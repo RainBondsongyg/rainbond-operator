@@ -2,15 +2,60 @@ package main
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/go-logr/logr"
 	rainbondv1alpha1 "github.com/goodrain/rainbond-operator/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 )
+
+func TestStartupTriggerUpgradesCleanupSchema(t *testing.T) {
+	raw, err := os.ReadFile("config/crd/bases/rainbond.io_rbdcomponents.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var definition unstructured.Unstructured
+	if err := yaml.Unmarshal(raw, &definition); err != nil {
+		t.Fatal(err)
+	}
+	versions, _, _ := unstructured.NestedSlice(definition.Object, "spec", "versions")
+	for _, raw := range versions {
+		unstructured.RemoveNestedField(raw.(map[string]interface{}), "schema", "openAPIV3Schema", "properties", "spec", "properties", "registryCoordination")
+	}
+	unstructured.SetNestedSlice(definition.Object, versions, "spec", "versions")
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), &definition)
+	scheme := runtime.NewScheme()
+	rainbondv1alpha1.AddToScheme(scheme)
+	trigger := &rainbondClusterReconcileTrigger{Client: fake.NewFakeClientWithScheme(scheme), SchemaClient: dynamicClient, Log: logr.Discard()}
+	if err := trigger.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !trigger.NeedLeaderElection() {
+		t.Fatal("schema update must run in the elected operator")
+	}
+	updated, err := dynamicClient.Resource(schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}).Get(context.Background(), definition.GetName(), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions, _, _ = unstructured.NestedSlice(updated.Object, "spec", "versions")
+	for _, raw := range versions {
+		version := raw.(map[string]interface{})
+		if version["name"] == "v1alpha1" {
+			_, found, _ := unstructured.NestedMap(version, "schema", "openAPIV3Schema", "properties", "spec", "properties", "registryCoordination")
+			if !found {
+				t.Fatal("operator startup left the cleanup field unavailable")
+			}
+		}
+	}
+}
 
 func TestStartupTriggerReconcilesClustersAndComponents(t *testing.T) {
 	t.Setenv("OPERATOR_VERSION", "test-version")

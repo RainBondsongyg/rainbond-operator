@@ -24,11 +24,13 @@ import (
 
 	"github.com/go-logr/logr"
 	apisixv2 "github.com/goodrain/rainbond-operator/api/v2"
+	crdcompat "github.com/goodrain/rainbond-operator/config/crd"
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "github.com/go-sql-driver/mysql"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	"k8s.io/client-go/util/retry"
@@ -131,9 +133,15 @@ func main() {
 
 	// Add a runnable to trigger reconcile after manager starts
 	// This ensures monitoring resources are created after operator upgrade
+	schemaClient, err := dynamic.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "unable to create CRD compatibility client")
+		os.Exit(1)
+	}
 	if err := mgr.Add(&rainbondClusterReconcileTrigger{
-		Client: mgr.GetClient(),
-		Log:    setupLog,
+		Client:       mgr.GetClient(),
+		Log:          setupLog,
+		SchemaClient: schemaClient,
 	}); err != nil {
 		setupLog.Error(err, "unable to add reconcile trigger runnable")
 		os.Exit(1)
@@ -148,13 +156,23 @@ func main() {
 
 // rainbondClusterReconcileTrigger triggers all cluster and component
 // reconciliations after an operator upgrade.
+// +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,resourceNames=rbdcomponents.rainbond.io,verbs=get;patch
 type rainbondClusterReconcileTrigger struct {
-	Client client.Client
-	Log    logr.Logger
+	Client       client.Client
+	Log          logr.Logger
+	SchemaClient dynamic.Interface
 }
+
+// Schema changes belong to the elected operator, before upgrade reconciliation.
+func (r *rainbondClusterReconcileTrigger) NeedLeaderElection() bool { return true }
 
 // Start implements manager.Runnable
 func (r *rainbondClusterReconcileTrigger) Start(ctx context.Context) error {
+	if r.SchemaClient != nil {
+		if err := crdcompat.EnsureRegistryCoordinationSchema(ctx, r.SchemaClient); err != nil {
+			r.Log.Error(err, "unable to update cleanup CRD schema; check operator CRD permissions")
+		}
+	}
 	// Wait a bit for the cache to be fully synced
 	time.Sleep(2 * time.Second)
 
