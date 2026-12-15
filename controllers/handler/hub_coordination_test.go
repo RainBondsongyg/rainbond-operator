@@ -8,6 +8,7 @@ import (
 
 	rbd "github.com/goodrain/rainbond-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -148,5 +149,54 @@ func TestClearingCoordinatorConfigurationCannotBypassExistingIngress(t *testing.
 	h.client = fake.NewClientBuilder().WithScheme(scheme).Build()
 	if err := h.protectRegistryCoordination(); err != nil {
 		t.Fatal("blocked default registry", err)
+	}
+}
+
+func TestRegistryCoordinationSupportsRWXMultiReplicaOfflineOptInAndVerifiedRemoval(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := batchv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RWX multi-replica HA + offline local hub opt-in
+	h := coordinatedHubFixture()
+	replicas := int32(2)
+	h.component.Spec.Replicas = &replicas
+	h.component.Spec.RegistryCoordination.AllowMultiReplica = true
+	h.component.Spec.RegistryCoordination.AllowLocalHubImage = true
+	h.component.Spec.RegistryCoordination.Image = "goodrain.me/cleanup@sha256:" + strings.Repeat("b", 64)
+	rwxPVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: hubDataPvcName, Namespace: "rbd-system"},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}},
+	}
+	h.client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(rwxPVC).Build()
+	rendered := h.deployment()
+	if rendered == nil {
+		t.Fatal("expected RWX multi-replica + offline opt-in deployment to render")
+	}
+
+	// 2. Verified removal blocked when active registry-gc job exists, allowed once GC finishes
+	existing := rendered.(*appsv1.Deployment)
+	activeJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "rainbond-registry-gc-1", Namespace: "rbd-system", Labels: map[string]string{"cleanup.rainbond.io/role": "registry-gc"}},
+		Status:     batchv1.JobStatus{Active: 1},
+	}
+	h.component.Spec.RegistryCoordination = nil
+	h.component.Annotations = map[string]string{"rainbond.io/registry-coordination-removal-verified": "true"}
+	h.client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing, activeJob).Build()
+	if err := h.protectRegistryCoordination(); err == nil {
+		t.Fatal("expected verified removal blocked while active registry-gc job exists")
+	}
+	finishedJob := activeJob.DeepCopy()
+	finishedJob.Status = batchv1.JobStatus{Active: 0, Succeeded: 1, Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}
+	h.client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing, finishedJob).Build()
+	if err := h.protectRegistryCoordination(); err != nil {
+		t.Fatalf("expected verified removal allowed when no active GC job exists, got %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/docker/distribution/reference"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -41,8 +42,15 @@ func (h *hub) applyRegistryCoordination(deployment *appsv1.Deployment) error {
 		cfg.RegistryPath == "/" || !path.IsAbs(cfg.RegistryPath) || path.Clean(cfg.RegistryPath) != cfg.RegistryPath {
 		return errRegistryCoordination
 	}
-	if replicas := h.component.Spec.Replicas; replicas != nil && (*replicas < 0 || *replicas > 1) {
-		return errRegistryCoordination
+	if replicas := h.component.Spec.Replicas; replicas != nil {
+		if *replicas < 0 || *replicas > 32 {
+			return errRegistryCoordination
+		}
+		if *replicas > 1 {
+			if !cfg.AllowMultiReplica || !h.hubPVCSupportsRWX() {
+				return errRegistryCoordination
+			}
+		}
 	}
 	origin, err := url.Parse(cfg.ConsoleURL)
 	if err != nil || origin.Host == "" || origin.User != nil || origin.RawQuery != "" || origin.Fragment != "" ||
@@ -61,7 +69,7 @@ func (h *hub) applyRegistryCoordination(deployment *appsv1.Deployment) error {
 	protectedOrigin := h.cluster.Spec.ImageHub.Domain
 	imageHost := (&url.URL{Host: imageOrigin}).Hostname()
 	protectedHost := (&url.URL{Host: protectedOrigin}).Hostname()
-	if imageHost == protectedHost || imageHost == "rbd-hub" || strings.HasPrefix(imageHost, "rbd-hub.") {
+	if (imageHost == protectedHost || imageHost == "rbd-hub" || strings.HasPrefix(imageHost, "rbd-hub.")) && !cfg.AllowLocalHubImage {
 		return errRegistryCoordination
 	}
 	for _, reserved := range []string{"/registry-coordinator", "/registry-gc", "/bin/registry", "/control", "/permit", "/tmp"} {
@@ -168,8 +176,64 @@ func (h *hub) applyRegistryCoordination(deployment *appsv1.Deployment) error {
 	return nil
 }
 
+func (h *hub) hubPVCSupportsRWX() bool {
+	if h.client == nil {
+		return false
+	}
+	var pvc corev1.PersistentVolumeClaim
+	if err := h.client.Get(h.ctx, client.ObjectKey{Namespace: h.component.Namespace, Name: hubDataPvcName}, &pvc); err != nil {
+		return false
+	}
+	for _, mode := range pvc.Spec.AccessModes {
+		if mode == corev1.ReadWriteMany {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *hub) hasActiveRegistryGCJob() (bool, error) {
+	if h.client == nil {
+		return true, errRegistryCoordination
+	}
+	var jobs batchv1.JobList
+	if err := h.client.List(h.ctx, &jobs, client.InNamespace(h.component.Namespace)); err != nil {
+		return true, err
+	}
+	for _, job := range jobs.Items {
+		isGC := job.Labels["cleanup.rainbond.io/role"] == "registry-gc" || strings.HasPrefix(job.Name, "rainbond-registry-gc-")
+		if !isGC {
+			for _, c := range job.Spec.Template.Spec.Containers {
+				if len(c.Command) > 0 && c.Command[0] == "/registry-gc" {
+					isGC = true
+					break
+				}
+			}
+		}
+		if !isGC {
+			continue
+		}
+		if job.Status.Active > 0 {
+			return true, nil
+		}
+		finished := false
+		for _, cond := range job.Status.Conditions {
+			if (cond.Type == batchv1.JobComplete || cond.Type == batchv1.JobFailed) && cond.Status == corev1.ConditionTrue {
+				finished = true
+				break
+			}
+		}
+		if !finished && job.Status.Succeeded == 0 && job.Status.Failed == 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // A removed optional field must not expose native Registry traffic while an
 // earlier coordinated deletion or maintenance operation might still exist.
+// Removal is allowed only after Core marks removal verified and no active
+// registry-gc Job exists in the namespace.
 func (h *hub) protectRegistryCoordination() error {
 	if h.component.Spec.RegistryCoordination != nil {
 		return nil
@@ -185,13 +249,26 @@ func (h *hub) protectRegistryCoordination() error {
 	if err != nil {
 		return err
 	}
-	if existing.Spec.Template.Annotations["rainbond.io/registry-gc-executor"] == "v1" {
-		return errors.New("registry coordination removal requires a verified migration")
-	}
-	for _, c := range existing.Spec.Template.Spec.Containers {
-		if c.Name == "registry-coordinator" || (len(c.Command) > 0 && c.Command[0] == "/registry-coordinator") {
-			return errors.New("registry coordination removal requires a verified migration")
+	coordinated := existing.Spec.Template.Annotations["rainbond.io/registry-gc-executor"] == "v1"
+	if !coordinated {
+		for _, c := range existing.Spec.Template.Spec.Containers {
+			if c.Name == "registry-coordinator" || (len(c.Command) > 0 && c.Command[0] == "/registry-coordinator") {
+				coordinated = true
+				break
+			}
 		}
 	}
-	return nil
+	if !coordinated {
+		return nil
+	}
+	if h.component.Annotations["rainbond.io/registry-coordination-removal-verified"] == "true" {
+		activeGC, err := h.hasActiveRegistryGCJob()
+		if err != nil {
+			return err
+		}
+		if !activeGC {
+			return nil
+		}
+	}
+	return errors.New("registry coordination removal requires a verified migration")
 }

@@ -733,6 +733,15 @@ spec:
                     description: AllowHTTP explicitly permits a trusted internal Console
                       HTTP origin.
                     type: boolean
+                  allowLocalHubImage:
+                    description: AllowLocalHubImage explicitly permits a node-preloaded
+                      coordinator image hosted on the local hub domain in offline
+                      clusters.
+                    type: boolean
+                  allowMultiReplica:
+                    description: AllowMultiReplica explicitly permits coordinated
+                      multi-replica rbd-hub on RWX storage.
+                    type: boolean
                   consoleURL:
                     type: string
                   controlSecret:

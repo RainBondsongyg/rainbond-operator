@@ -243,6 +243,12 @@ type RegistryCoordinationSpec struct {
 	// AllowHTTP explicitly permits a trusted internal Console HTTP origin.
 	// +optional
 	AllowHTTP bool `json:"allowHTTP,omitempty"`
+	// AllowMultiReplica explicitly permits coordinated multi-replica rbd-hub on RWX storage.
+	// +optional
+	AllowMultiReplica bool `json:"allowMultiReplica,omitempty"`
+	// AllowLocalHubImage explicitly permits a node-preloaded coordinator image hosted on the local hub domain in offline clusters.
+	// +optional
+	AllowLocalHubImage bool `json:"allowLocalHubImage,omitempty"`
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 }
